@@ -166,6 +166,7 @@ int main() {
     r.stats();
     CHECK(r.foreign_n.state == 225 && r.received.state == 0);
     CHECK(log_count("cannot tell which is yours") == 1);
+    CHECK(log_count("sensors 0x5A and 0x11 heard") == 1);  // the warning names both IDs
   }
   {  // Ours lossy (2 of 3 packets lost), neighbour clean: still nothing learned.
     fresh_start();
