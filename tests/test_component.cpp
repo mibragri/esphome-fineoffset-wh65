@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Flow tests for FineOffsetWh65 with stand-in ESPHome headers (tests/stubs).
 //
-// Expected behaviour comes from the README contract (an ID is learned when it
-// was the only one heard for three minutes, at least three times; it is kept
-// across restarts and never switched on its own; values become unknown after
-// `timeout`), the send interval of about 16 s and the payload layout from
-// rtl_433 fineoffset.c (lines 248-278), not from the implementation.
+// Expected behaviour comes from the README contract (an ID is learned once it
+// was heard at least three times, learning has run three minutes, and no other
+// ID was heard in the last 30 minutes; it is kept across restarts and never
+// switched on its own; values become unknown after `timeout`), the send
+// interval of about 16 s and the payload layout from rtl_433 fineoffset.c
+// (lines 248-278), not from the implementation.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +40,7 @@ static constexpr uint32_t TIMEOUT_MS = 300000;
 // README: one ID alone for three minutes. With a packet every 16 s the 13th
 // packet is the first at or past 180 s after the first one.
 static constexpr int PACKETS_TO_LEARN = 13;
+static constexpr uint32_t QUIET_MS = 1800000;  // README: no other ID in the last 30 minutes
 
 // A WH65 payload per rtl_433's layout: FF II DD VT TT HH WW GG RR RR UU UU LL LL LL CC BB.
 struct Fields {
@@ -175,17 +177,62 @@ int main() {
     }
     CHECK(r.temp.hist.empty() && std::isnan(r.active.state));
   }
-  {  // A neighbour heard once early, then gone: the next window learns ours.
+  {  // A neighbour heard once, then gone: ours is learned 30 minutes after the neighbour's last packet.
     fresh_start();
     Rig r;
     r.rx(packet_from(0x11));
+    uint32_t neighbour_at = g_now;
     CHECK(std::isnan(r.foreign.state));
     r.rx(packet_from(0x5A));
-    CHECK(r.foreign.state == 0x5A);  // second ID in the window: shown while undecided
-    for (int i = 0; i < 2 * PACKETS_TO_LEARN; ++i)
+    CHECK(r.foreign.state == 0x11);  // the other ID is shown while undecided
+    while (g_now + SEND_INTERVAL_MS - neighbour_at <= QUIET_MS)
       r.rx(packet_from(0x5A));
+    CHECK(r.temp.hist.empty());  // still within 30 minutes of the neighbour
+    r.rx(packet_from(0x5A));
     CHECK(r.active.state == 0x5A && r.temp.state == 20.0f);
-    CHECK(std::isnan(r.foreign.state));  // our own ID is no longer shown as foreign
+    CHECK(std::isnan(r.foreign.state));
+  }
+  {  // A neighbour heard only every four minutes: never learned, however strong ours is.
+    fresh_start();
+    Rig r;
+    for (int i = 0; i < 450; ++i)  // two hours
+      r.rx(packet_from(i % 15 == 7 ? 0x11 : 0x5A));
+    CHECK(r.temp.hist.empty() && std::isnan(r.active.state));
+  }
+  {  // At least three packets: a weak link heard twice in four minutes is not learned yet.
+    fresh_start();
+    Rig r;
+    r.rx(packet_from(0x5A));
+    r.idle(200000);
+    r.rx(packet_from(0x5A));
+    CHECK(r.temp.hist.empty());
+    r.rx(packet_from(0x5A));
+    CHECK(r.active.state == 0x5A);
+  }
+  {  // More IDs than slots: nothing learned; once they are gone for 30 minutes ours is.
+    fresh_start();
+    Rig r;
+    for (int round = 0; round < 20; ++round)
+      for (uint8_t id : {0x5A, 0x11, 0x22, 0x33, 0x44, 0x55})
+        r.rx(packet_from(id));
+    CHECK(r.temp.hist.empty() && std::isnan(r.active.state));
+    for (int i = 0; i < 120; ++i)
+      r.rx(packet_from(0x5A));
+    CHECK(r.active.state == 0x5A);
+  }
+  {  // relearn() while learning with two arrays: starts over and may warn again.
+    fresh_start();
+    Rig r;
+    r.rx(packet_from(0x5A));
+    r.rx(packet_from(0x11));
+    CHECK(log_count("cannot tell which is yours") == 1);
+    r.c->relearn();
+    r.rx(packet_from(0x22));
+    r.rx(packet_from(0x33));
+    CHECK(log_count("cannot tell which is yours") == 2);
+    r.c->relearn();
+    r.learn(0x77);  // the earlier IDs are forgotten: one ID alone is learned in three minutes
+    CHECK(r.active.state == 0x77);
   }
   {  // Restart: the learned ID is kept and shown at once; a neighbour heard first is ignored.
     fresh_start();

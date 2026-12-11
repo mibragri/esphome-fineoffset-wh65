@@ -12,11 +12,13 @@
 
 namespace esphome::fineoffset_wh65 {
 
-// Learning: an ID is learned once it was heard at least LEARN_PACKETS times and
-// no other ID was heard during an observation window of LEARN_WINDOW_MS
-// (about eleven send intervals). Two or more IDs in a window: nothing is learned.
+// Learning: an ID is learned once it was heard at least LEARN_PACKETS times,
+// learning has run for at least LEARN_MIN_MS, and no other ID was heard in the
+// last LEARN_QUIET_MS. One array in range: learned after three minutes. While
+// another ID is heard at least every 30 minutes, nothing is learned.
 static constexpr uint8_t LEARN_PACKETS = 3;
-static constexpr uint32_t LEARN_WINDOW_MS = 180000;
+static constexpr uint32_t LEARN_MIN_MS = 180000;
+static constexpr uint32_t LEARN_QUIET_MS = 1800000;
 static constexpr uint8_t LEARN_SLOTS = 4;
 // How often counters and radio status are published.
 static constexpr uint32_t STATS_INTERVAL_MS = 60000;
@@ -30,7 +32,7 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
 
   void on_packet(const std::vector<uint8_t> &packet, float freq_offset, float rssi, uint8_t lqi) override;
 
-  /// Forget the learned sensor ID and start learning again (see LEARN_WINDOW_MS).
+  /// Forget the learned sensor ID and start learning again (see LEARN_MIN_MS).
   /// For a battery change. Does nothing when sensor_id is fixed in the configuration.
   void relearn();
 
@@ -63,7 +65,7 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
 
  protected:
   bool accept_id_(uint8_t id, uint32_t now);
-  uint8_t record_heard_(uint8_t id);
+  void forget_quiet_ids_(uint32_t now);
   void start_learning_(uint32_t now);
   void publish_(const fineoffset::Wh65Reading &r, float rssi);
   void publish_stale_();
@@ -79,6 +81,7 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   struct Heard {
     uint8_t id;
     uint8_t count;
+    uint32_t last_ms;
   };
   Heard heard_[LEARN_SLOTS]{};
   uint8_t heard_n_{0};

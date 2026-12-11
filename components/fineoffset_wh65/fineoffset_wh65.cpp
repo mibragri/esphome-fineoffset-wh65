@@ -52,8 +52,8 @@ void FineOffsetWh65::dump_config() {
   } else if (this->have_id_) {
     ESP_LOGCONFIG(TAG, "  Sensor ID: 0x%02X (learned)", this->id_);
   } else {
-    ESP_LOGCONFIG(TAG, "  Sensor ID: not learned yet (one ID alone for %u s, at least %u packets)",
-                  (unsigned) (LEARN_WINDOW_MS / 1000), (unsigned) LEARN_PACKETS);
+    ESP_LOGCONFIG(TAG, "  Sensor ID: not learned yet (needs %u packets, %u s, no other ID for %u s)",
+                  (unsigned) LEARN_PACKETS, (unsigned) (LEARN_MIN_MS / 1000), (unsigned) (LEARN_QUIET_MS / 1000));
   }
   ESP_LOGCONFIG(TAG, "  Timeout: %u s", (unsigned) (this->timeout_ms_ / 1000));
 }
@@ -85,52 +85,65 @@ void FineOffsetWh65::start_learning_(uint32_t now) {
   this->heard_n_ = 0;
 }
 
-// Counts the ID in the current window; returns its count. A new ID beyond the
-// first is published as foreign. More than LEARN_SLOTS IDs: the extra ones are
-// not stored, but heard_n_ already shows the window is ambiguous.
-uint8_t FineOffsetWh65::record_heard_(uint8_t id) {
-  for (uint8_t i = 0; i < this->heard_n_; ++i) {
-    if (this->heard_[i].id == id) {
-      if (this->heard_[i].count < 255)
-        this->heard_[i].count++;
-      return this->heard_[i].count;
-    }
-  }
-  if (this->heard_n_ < LEARN_SLOTS)
-    this->heard_[this->heard_n_++] = {id, 1};
-  if (this->heard_n_ > 1 && this->foreign_id_sensor_ != nullptr)
-    this->foreign_id_sensor_->publish_state(id);
-  return 1;
-}
-
 void FineOffsetWh65::store_id_(bool valid) {
   uint32_t value = valid ? (STORED_VALID | this->id_) : 0;
   this->pref_.save(&value);
   global_preferences->sync();
 }
 
+// Drops IDs not heard for LEARN_QUIET_MS.
+void FineOffsetWh65::forget_quiet_ids_(uint32_t now) {
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < this->heard_n_; ++i) {
+    if (now - this->heard_[i].last_ms <= LEARN_QUIET_MS)
+      this->heard_[kept++] = this->heard_[i];
+  }
+  this->heard_n_ = kept;
+}
+
 // The ID is learned once and kept across restarts. It never changes on its own:
 // a different ID is counted and shown as foreign, even while our sensor is silent,
 // so a neighbour's or a spoofed array cannot take over. While learning, an ID is
-// taken only if it was the only one heard for a whole window; with two arrays in
-// range nothing is learned and both show up, so the user can set sensor_id.
+// taken only if no other ID was heard for LEARN_QUIET_MS; with two arrays in range
+// nothing is learned and both show up, so the user can set sensor_id.
 // After a battery change the user calls relearn().
 bool FineOffsetWh65::accept_id_(uint8_t id, uint32_t now) {
   if (this->have_id_)
     return id == this->id_;
-  if (!this->learning_ || (now - this->learn_start_ms_ >= LEARN_WINDOW_MS && this->heard_n_ > 1))
-    this->start_learning_(now);  // first packet, or the last window was ambiguous
-  const uint8_t count = this->record_heard_(id);
-  if (this->heard_n_ > 1) {
+  if (!this->learning_)
+    this->start_learning_(now);
+  this->forget_quiet_ids_(now);
+  Heard *heard = nullptr;
+  for (uint8_t i = 0; i < this->heard_n_; ++i) {
+    if (this->heard_[i].id == id)
+      heard = &this->heard_[i];
+  }
+  if (heard == nullptr && this->heard_n_ < LEARN_SLOTS) {
+    heard = &this->heard_[this->heard_n_++];
+    *heard = {id, 0, now};
+  }
+  if (heard != nullptr) {
+    if (heard->count < 255)
+      heard->count++;
+    heard->last_ms = now;
+  }
+  if (heard == nullptr || this->heard_n_ > 1) {  // another ID heard within LEARN_QUIET_MS
+    for (uint8_t i = 0; i < this->heard_n_; ++i) {
+      if (this->heard_[i].id != id && this->foreign_id_sensor_ != nullptr) {
+        this->foreign_id_sensor_->publish_state(this->heard_[i].id);
+        break;
+      }
+    }
     if (!this->warned_ambiguous_) {
-      ESP_LOGW(TAG, "Learning: %u sensors heard (0x%02X, 0x%02X%s); cannot tell which is yours. Set sensor_id.",
-               (unsigned) this->heard_n_, this->heard_[0].id, this->heard_[1].id, this->heard_n_ > 2 ? ", ..." : "");
+      ESP_LOGW(TAG, "Learning: sensors 0x%02X and 0x%02X%s heard; cannot tell which is yours. Set sensor_id.",
+               this->heard_[0].id, this->heard_[0].id == id && this->heard_n_ > 1 ? this->heard_[1].id : id,
+               this->heard_n_ > 2 ? " and more" : "");
       this->warned_ambiguous_ = true;
     }
     return false;
   }
-  if (count < LEARN_PACKETS || now - this->learn_start_ms_ < LEARN_WINDOW_MS) {
-    ESP_LOGD(TAG, "Learning: sensor 0x%02X heard %u times in %u s", id, (unsigned) count,
+  if (heard->count < LEARN_PACKETS || now - this->learn_start_ms_ < LEARN_MIN_MS) {
+    ESP_LOGD(TAG, "Learning: sensor 0x%02X heard %u times in %u s", id, (unsigned) heard->count,
              (unsigned) ((now - this->learn_start_ms_) / 1000));
     return false;
   }
