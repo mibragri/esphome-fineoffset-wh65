@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly: compile against the latest ESPHome release to catch breaking changes.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Decoder host tests
+        run: tests/run.sh
+
+  esphome-compile:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        esphome: ["==2026.11.3", ""]
+    name: esphome-compile (${{ matrix.esphome || 'latest' }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install ESPHome
+        run: pip install "esphome${{ matrix.esphome }}"
+      - name: Placeholder secrets
+        run: |
+          key=$(python -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')
+          printf 'wifi_ssid: "ci"\nwifi_password: "ci-placeholder"\napi_encryption_key: "%s"\n' "$key" > secrets.yaml
+      - name: Validate
+        run: esphome config example.yaml > /dev/null
+      - name: Compile
+        run: esphome compile example.yaml

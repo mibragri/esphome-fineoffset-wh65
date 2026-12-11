@@ -1,0 +1,80 @@
+# Example: ESP32-S3 with a CC1101 868 MHz module receiving a Fine Offset WH65.
+# Used by CI as a compile test. Secrets (wifi_ssid, wifi_password,
+# api_encryption_key) belong in a secrets.yaml next to this file.
+
+esphome:
+  name: wh65-receiver
+  min_version: 2026.11.0
+
+esp32:
+  variant: esp32s3
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+external_components:
+  # In your own configuration use:
+  #   - source: github://mibragri/esphome-fineoffset-wh65@<version>
+  #     components: [fineoffset_wh65]
+  - source:
+      type: local
+      path: components
+
+spi:
+  clk_pin: GPIO12
+  mosi_pin: GPIO11
+  miso_pin: GPIO13
+
+cc1101:
+  id: radio
+  cs_pin: GPIO10
+  gdo0_pin: GPIO9
+  frequency: 868.35MHz
+  modulation_type: 2-FSK
+  symbol_rate: 17241
+  fsk_deviation: 35kHz
+  filter_bandwidth: 203kHz
+  sync_mode: 16/16
+  sync1: 0x2D
+  sync0: 0xD4
+  packet_mode: true
+  packet_length: 17
+  crc_enable: false
+  whitening: false
+
+fineoffset_wh65:
+  cc1101_id: radio
+  temperature:
+    name: Temperature
+  humidity:
+    name: Humidity
+  wind_speed:
+    name: Wind speed
+  wind_gust:
+    name: Wind gust
+  wind_direction:
+    name: Wind direction
+  rain:
+    name: Rain total
+  uv_index:
+    name: UV index
+  illuminance:
+    name: Illuminance
+  battery_low:
+    name: Battery low
+  signal_strength:
+    name: Sensor signal

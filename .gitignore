@@ -1,0 +1,4 @@
+.esphome/
+secrets.yaml
+tests/build/
+__pycache__/
