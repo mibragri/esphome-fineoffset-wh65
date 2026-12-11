@@ -57,6 +57,7 @@ CONF_RADIO_OK = "radio_ok"
 # The WH65 sends about every 16 s (rtl_433 fineoffset.c). A shorter timeout
 # would blank the values between two regular packets.
 MIN_TIMEOUT = TimePeriod(seconds=60)
+MAX_TIMEOUT = TimePeriod(hours=24)
 
 ns = cg.esphome_ns.namespace("fineoffset_wh65")
 FineOffsetWh65 = ns.class_("FineOffsetWh65", cg.Component)
@@ -78,7 +79,7 @@ CONFIG_SCHEMA = cv.Schema(
         # and kept across restarts; it changes only through relearn().
         cv.Optional(CONF_SENSOR_ID): cv.hex_uint8_t,
         cv.Optional(CONF_TIMEOUT, default="5min"): cv.All(
-            cv.positive_time_period_milliseconds, cv.Range(min=MIN_TIMEOUT)
+            cv.positive_time_period_milliseconds, cv.Range(min=MIN_TIMEOUT, max=MAX_TIMEOUT)
         ),
         cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
             unit_of_measurement=UNIT_CELSIUS,
@@ -185,6 +186,7 @@ _RADIO_REQUIREMENTS = {
     "packet_length": 17,
     "crc_enable": False,
     "whitening": False,
+    "manchester": False,
     "sync_mode": "16/16",
     "sync1": 0x2D,
     "sync0": 0xD4,
@@ -194,7 +196,12 @@ _RADIO_REQUIREMENTS = {
 def _check_radio(radio_config):
     for key, wanted in _RADIO_REQUIREMENTS.items():
         if radio_config.get(key) != wanted:
-            shown = f"0x{wanted:02X}" if key.startswith("sync") and key != "sync_mode" else wanted
+            if isinstance(wanted, bool):
+                shown = str(wanted).lower()
+            elif key in ("sync1", "sync0"):
+                shown = f"0x{wanted:02X}"
+            else:
+                shown = wanted
             raise cv.Invalid(
                 f"fineoffset_wh65 needs '{key}: {shown}' on the cc1101 component",
                 path=[key],

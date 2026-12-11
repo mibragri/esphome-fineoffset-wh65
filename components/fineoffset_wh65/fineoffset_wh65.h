@@ -12,8 +12,12 @@
 
 namespace esphome::fineoffset_wh65 {
 
-// Valid packets in a row with the same ID before that ID is learned.
+// Learning: an ID is learned once it was heard at least LEARN_PACKETS times and
+// no other ID was heard during an observation window of LEARN_WINDOW_MS
+// (about eleven send intervals). Two or more IDs in a window: nothing is learned.
 static constexpr uint8_t LEARN_PACKETS = 3;
+static constexpr uint32_t LEARN_WINDOW_MS = 180000;
+static constexpr uint8_t LEARN_SLOTS = 4;
 // How often counters and radio status are published.
 static constexpr uint32_t STATS_INTERVAL_MS = 60000;
 
@@ -26,7 +30,7 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
 
   void on_packet(const std::vector<uint8_t> &packet, float freq_offset, float rssi, uint8_t lqi) override;
 
-  /// Forget the learned sensor ID; the next LEARN_PACKETS packets of one ID are learned.
+  /// Forget the learned sensor ID and start learning again (see LEARN_WINDOW_MS).
   /// For a battery change. Does nothing when sensor_id is fixed in the configuration.
   void relearn();
 
@@ -58,7 +62,9 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   void set_radio_ok_binary_sensor(binary_sensor::BinarySensor *s) { this->radio_ok_ = s; }
 
  protected:
-  bool accept_id_(uint8_t id);
+  bool accept_id_(uint8_t id, uint32_t now);
+  uint8_t record_heard_(uint8_t id);
+  void start_learning_(uint32_t now);
   void publish_(const fineoffset::Wh65Reading &r, float rssi);
   void publish_stale_();
   void publish_stats_();
@@ -70,8 +76,16 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   bool fixed_id_{false};
   bool have_id_{false};
   uint8_t id_{0};
-  uint8_t candidate_id_{0};
-  uint8_t candidate_count_{0};
+  struct Heard {
+    uint8_t id;
+    uint8_t count;
+  };
+  Heard heard_[LEARN_SLOTS]{};
+  uint8_t heard_n_{0};
+  bool learning_{false};
+  uint32_t learn_start_ms_{0};
+  bool warned_ambiguous_{false};
+  bool heard_since_boot_{false};
   uint32_t timeout_ms_{300000};
   uint32_t last_ok_ms_{0};
   bool stale_{true};  // no current value; last_ok_ms_ is meaningful only while false

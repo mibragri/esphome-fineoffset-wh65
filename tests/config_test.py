@@ -29,6 +29,11 @@ CASES = [
     ("OOK", "  modulation_type: 2-FSK", "  modulation_type: ASK/OOK", "modulation_type"),
     ("timeout too short", "  cc1101_id: radio", "  cc1101_id: radio\n  timeout: 30s", "timeout"),
     ("timeout at minimum", "  cc1101_id: radio", "  cc1101_id: radio\n  timeout: 60s", None),
+    ("timeout too long", "  cc1101_id: radio", "  cc1101_id: radio\n  timeout: 2d", "timeout"),
+    ("no packet mode", "  packet_mode: true", "  packet_mode: false", "packet_mode"),
+    ("wrong sync0", "  sync0: 0xD4", "  sync0: 0x91", "sync0"),
+    ("manchester on", "  whitening: false", "  whitening: false\n  manchester: true", "manchester"),
+    ("GFSK accepted", "  modulation_type: 2-FSK", "  modulation_type: GFSK", None),
 ]
 
 

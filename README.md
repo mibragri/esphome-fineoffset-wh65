@@ -30,9 +30,11 @@ Diagnostics, all optional:
 | Option | What it shows |
 |---|---|
 | `active_sensor_id` | the sensor ID in use |
-| `foreign_sensor_id` | the last other ID heard, for example a neighbour's array, or yours after a battery change |
-| `packets_received`, `packets_rejected`, `packets_foreign`, `packets_other` | counters, published every minute: accepted, checksum errors, other IDs, other Fine Offset device types |
-| `radio_ok` | binary sensor; off when ESPHome's `cc1101` component has failed, for example because the module is not found |
+| `foreign_sensor_id` | the last other ID heard, for example a neighbour's array, or yours after a battery change; while learning with two arrays in range, the second one |
+| `packets_received`, `packets_rejected`, `packets_foreign`, `packets_other` | counters, published every minute: packets used; checksum errors; valid packets not used (other IDs, and every packet while learning); frames whose first byte is not 0x24 (other Fine Offset types, and noise that happened to match the sync word) |
+| `radio_ok` | binary sensor; off when ESPHome's `cc1101` component has failed at start, for example because the module is not found |
+
+`radio_ok` does not notice a radio that stops receiving later. The counters do: with a working radio, `packets_other` keeps growing from noise alone, so if all four counters stop growing, the radio is deaf. The component does not re-initialise the radio by itself; restart the device.
 
 If no valid packet arrives within `timeout` (default 5 min, at least 60 s; the array sends about every 16 s), every value becomes unknown, including `battery_low`, so automations do not act on stale data.
 
@@ -87,7 +89,7 @@ button:
 
 **Radio settings.** Fine Offset sensors use 2-FSK at about 17.24 kbit/s with the sync word 0x2DD4 (rtl_433). The WH65 payload after the sync word is 17 bytes. The CC1101's carrier has to sit between the two FSK tones; for 868 MHz sensors these were reported at about 868.3 and 868.4 MHz ([rtl_433 #2072](https://github.com/merbanan/rtl_433/issues/2072), measured on a WS90 with an SDR), hence 868.35 MHz. The deviation of 35 kHz is an assumption until measured. The component checks at build time that the referenced `cc1101` uses packet mode, a length of 17, sync word 2D D4 with 16/16 sync, 2-FSK, and no CRC or whitening, because any other setting fails silently on air.
 
-**Sensor ID.** The array picks a new ID whenever its batteries are changed. With `sensor_id` set, only that ID is used. Without it, the component learns the first ID it hears three times in a row and keeps it across restarts. **It never switches on its own**, not even while your sensor is silent, so a neighbour's or a spoofed array cannot take over. After a battery change, call `relearn()` (the button in the example); the component then learns the next ID heard three times in a row. Other IDs are counted and shown in `foreign_sensor_id`.
+**Sensor ID.** The array may pick a new ID when its batteries are changed (rtl_433: "set on battery change"). With `sensor_id` set, only that ID is used. Without it, the component learns an ID once that ID was **the only one heard for three minutes**, at least three times, and keeps it across restarts. If two or more IDs are heard in that time, nothing is learned: the log names them, `foreign_sensor_id` shows one, and you set `sensor_id` to yours. **The learned ID never switches on its own**, not even while your sensor is silent, so a neighbour's or a spoofed array cannot take over. After a battery change, put the array back on air first, then call `relearn()` (the button in the example) and check `active_sensor_id`: if your array is silent for the whole three minutes while a neighbour's sends, the neighbour's ID is learned. Once you know your ID, setting `sensor_id` is the safest choice.
 
 **WH24 is not supported.** WH24, WH65 and WS69 share the family code 0x24. rtl_433 tells them apart by preamble length, which a packet-mode radio does not deliver. This component always applies the WH65 factors: 0.51 m/s per wind count and 0.254 mm per rain tip.
 
@@ -99,7 +101,7 @@ tests/config_test.py  # needs esphome; checks that wrong radio settings are reje
 ```
 
 - `tests/test_wh65_decode.cpp`: rtl_433's example payloads and payloads built from its field layout, including range limits.
-- `tests/test_component.cpp`: ID learning, restart, no automatic switch, relearn, timeout, clock wrap, diagnostics, against stand-in ESPHome headers.
+- `tests/test_component.cpp`: ID learning (alone, with two arrays alternating, with a lossy link), restart, no automatic switch, relearn, pinning, timeout, clock wrap, diagnostics, against stand-in ESPHome headers.
 - `tests/differential/`: runs rtl_433's own WH24/WH65 decoder, copied unchanged, next to this one on about 1.2 million generated frames (valid, random, single and double bit errors, every UV and temperature value). The only allowed difference is the range limit above.
 
 CI runs all of them and compiles `example.yaml` against the oldest supported ESPHome release (2026.11.0) and the latest one, also weekly, to catch breaking ESPHome changes early.

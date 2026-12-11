@@ -19,14 +19,19 @@ using fineoffset::Wh65Result;
 
 void FineOffsetWh65::setup() {
   this->pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash("fineoffset_wh65_sensor_id"), true);
-  if (!this->fixed_id_) {
-    uint32_t stored = 0;
-    if (this->pref_.load(&stored) && (stored & STORED_VALID)) {
-      this->id_ = uint8_t(stored & 0xff);
-      this->have_id_ = true;
-      ESP_LOGI(TAG, "Using learned sensor ID 0x%02X", this->id_);
-    }
+  uint32_t stored = 0;
+  const bool have_stored = this->pref_.load(&stored) && (stored & STORED_VALID);
+  if (this->fixed_id_) {
+    // A pin replaces any learned ID; clear it so removing the pin later starts afresh.
+    if (have_stored)
+      this->store_id_(false);
+  } else if (have_stored) {
+    this->id_ = uint8_t(stored & 0xff);
+    this->have_id_ = true;
+    ESP_LOGI(TAG, "Using learned sensor ID 0x%02X", this->id_);
   }
+  if (this->have_id_ && this->sensor_id_sensor_ != nullptr)
+    this->sensor_id_sensor_->publish_state(this->id_);
   this->set_interval("stats", STATS_INTERVAL_MS, [this]() { this->publish_stats_(); });
 }
 
@@ -47,7 +52,8 @@ void FineOffsetWh65::dump_config() {
   } else if (this->have_id_) {
     ESP_LOGCONFIG(TAG, "  Sensor ID: 0x%02X (learned)", this->id_);
   } else {
-    ESP_LOGCONFIG(TAG, "  Sensor ID: not learned yet (%u matching packets needed)", (unsigned) LEARN_PACKETS);
+    ESP_LOGCONFIG(TAG, "  Sensor ID: not learned yet (one ID alone for %u s, at least %u packets)",
+                  (unsigned) (LEARN_WINDOW_MS / 1000), (unsigned) LEARN_PACKETS);
   }
   ESP_LOGCONFIG(TAG, "  Timeout: %u s", (unsigned) (this->timeout_ms_ / 1000));
 }
@@ -57,14 +63,44 @@ void FineOffsetWh65::relearn() {
     ESP_LOGW(TAG, "Relearn ignored: sensor_id 0x%02X is fixed in the configuration", this->id_);
     return;
   }
-  ESP_LOGI(TAG, "Forgetting sensor ID 0x%02X; learning the next sensor heard %u times in a row", this->id_,
-           (unsigned) LEARN_PACKETS);
+  if (this->have_id_) {
+    ESP_LOGI(TAG, "Forgetting sensor ID 0x%02X; learning again", this->id_);
+  } else {
+    ESP_LOGI(TAG, "Restarting learning");
+  }
   this->have_id_ = false;
-  this->candidate_count_ = 0;
+  this->learning_ = false;
+  this->warned_ambiguous_ = false;  // warn once per learning attempt, not per window
   this->store_id_(false);
   this->publish_stale_();
   if (this->sensor_id_sensor_ != nullptr)
     this->sensor_id_sensor_->publish_state(NAN);
+  if (this->foreign_id_sensor_ != nullptr)
+    this->foreign_id_sensor_->publish_state(NAN);
+}
+
+void FineOffsetWh65::start_learning_(uint32_t now) {
+  this->learning_ = true;
+  this->learn_start_ms_ = now;
+  this->heard_n_ = 0;
+}
+
+// Counts the ID in the current window; returns its count. A new ID beyond the
+// first is published as foreign. More than LEARN_SLOTS IDs: the extra ones are
+// not stored, but heard_n_ already shows the window is ambiguous.
+uint8_t FineOffsetWh65::record_heard_(uint8_t id) {
+  for (uint8_t i = 0; i < this->heard_n_; ++i) {
+    if (this->heard_[i].id == id) {
+      if (this->heard_[i].count < 255)
+        this->heard_[i].count++;
+      return this->heard_[i].count;
+    }
+  }
+  if (this->heard_n_ < LEARN_SLOTS)
+    this->heard_[this->heard_n_++] = {id, 1};
+  if (this->heard_n_ > 1 && this->foreign_id_sensor_ != nullptr)
+    this->foreign_id_sensor_->publish_state(id);
+  return 1;
 }
 
 void FineOffsetWh65::store_id_(bool valid) {
@@ -75,25 +111,35 @@ void FineOffsetWh65::store_id_(bool valid) {
 
 // The ID is learned once and kept across restarts. It never changes on its own:
 // a different ID is counted and shown as foreign, even while our sensor is silent,
-// so a neighbour's or a spoofed array cannot take over. After a battery change the
-// user calls relearn().
-bool FineOffsetWh65::accept_id_(uint8_t id) {
+// so a neighbour's or a spoofed array cannot take over. While learning, an ID is
+// taken only if it was the only one heard for a whole window; with two arrays in
+// range nothing is learned and both show up, so the user can set sensor_id.
+// After a battery change the user calls relearn().
+bool FineOffsetWh65::accept_id_(uint8_t id, uint32_t now) {
   if (this->have_id_)
     return id == this->id_;
-  if (this->candidate_count_ > 0 && id == this->candidate_id_) {
-    this->candidate_count_++;
-  } else {
-    this->candidate_id_ = id;
-    this->candidate_count_ = 1;
+  if (!this->learning_ || (now - this->learn_start_ms_ >= LEARN_WINDOW_MS && this->heard_n_ > 1))
+    this->start_learning_(now);  // first packet, or the last window was ambiguous
+  const uint8_t count = this->record_heard_(id);
+  if (this->heard_n_ > 1) {
+    if (!this->warned_ambiguous_) {
+      ESP_LOGW(TAG, "Learning: %u sensors heard (0x%02X, 0x%02X%s); cannot tell which is yours. Set sensor_id.",
+               (unsigned) this->heard_n_, this->heard_[0].id, this->heard_[1].id, this->heard_n_ > 2 ? ", ..." : "");
+      this->warned_ambiguous_ = true;
+    }
+    return false;
   }
-  if (this->candidate_count_ < LEARN_PACKETS) {
-    ESP_LOGD(TAG, "Learning: sensor 0x%02X heard %u of %u times", id, (unsigned) this->candidate_count_,
-             (unsigned) LEARN_PACKETS);
+  if (count < LEARN_PACKETS || now - this->learn_start_ms_ < LEARN_WINDOW_MS) {
+    ESP_LOGD(TAG, "Learning: sensor 0x%02X heard %u times in %u s", id, (unsigned) count,
+             (unsigned) ((now - this->learn_start_ms_) / 1000));
     return false;
   }
   this->id_ = id;
   this->have_id_ = true;
+  this->learning_ = false;
   this->store_id_(true);
+  if (this->foreign_id_sensor_ != nullptr)
+    this->foreign_id_sensor_->publish_state(NAN);
   ESP_LOGI(TAG, "Learned sensor ID 0x%02X", id);
   return true;
 }
@@ -118,13 +164,14 @@ void FineOffsetWh65::on_packet(const std::vector<uint8_t> &packet, float freq_of
       ESP_LOGD(TAG, "Short packet: %u bytes", (unsigned) packet.size());
       return;
   }
-  if (!this->accept_id_(r.id)) {
+  const uint32_t now = millis();
+  if (!this->accept_id_(r.id, now)) {
+    this->foreign_count_++;  // valid packets not used: other IDs, and every packet while learning
     if (this->have_id_) {
-      this->foreign_count_++;
       ESP_LOGD(TAG, "Ignored sensor 0x%02X (ours is 0x%02X), rssi %.0f dBm", r.id, this->id_, rssi);
       if (this->foreign_id_sensor_ != nullptr)
         this->foreign_id_sensor_->publish_state(r.id);
-      if (this->stale_ && !this->warned_foreign_) {
+      if (this->stale_ && this->heard_since_boot_ && !this->warned_foreign_) {
         ESP_LOGW(TAG, "Sensor 0x%02X is silent while 0x%02X is heard; after a battery change use relearn", this->id_,
                  r.id);
         this->warned_foreign_ = true;  // once per silent period
@@ -138,8 +185,9 @@ void FineOffsetWh65::on_packet(const std::vector<uint8_t> &packet, float freq_of
     if (this->sensor_id_sensor_ != nullptr)
       this->sensor_id_sensor_->publish_state(r.id);
   }
-  this->last_ok_ms_ = millis();
+  this->last_ok_ms_ = now;
   this->stale_ = false;
+  this->heard_since_boot_ = true;
   this->warned_foreign_ = false;
   ESP_LOGD(TAG, "0x%02X: %.1f C %u%% wind %.2f gust %.2f m/s dir %u rain %.1f mm uv %u lux %.0f bat %s rssi %.0f",
            r.id, r.temperature_c, r.humidity, r.wind_speed_ms, r.gust_ms, r.wind_dir_deg, r.rain_mm, r.uv_index,
@@ -178,7 +226,7 @@ void FineOffsetWh65::publish_stale_() {
 }
 
 void FineOffsetWh65::publish_stats_() {
-  if (this->radio_ok_ != nullptr && this->radio_ != nullptr)
+  if (this->radio_ok_ != nullptr)
     this->radio_ok_->publish_state(!this->radio_->is_failed());
   if (this->packets_received_ != nullptr)
     this->packets_received_->publish_state(this->ok_count_);
