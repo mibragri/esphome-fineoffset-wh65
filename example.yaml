@@ -28,7 +28,7 @@ ota:
 
 external_components:
   # In your own configuration use:
-  #   - source: github://mibragri/esphome-fineoffset-wh65@<version>
+  #   - source: github://mibragri/esphome-fineoffset-wh65@v0.2.0
   #     components: [fineoffset_wh65]
   - source:
       type: local
@@ -57,6 +57,7 @@ cc1101:
   whitening: false
 
 fineoffset_wh65:
+  id: wh65
   cc1101_id: radio
   temperature:
     name: Temperature
@@ -78,3 +79,28 @@ fineoffset_wh65:
     name: Battery low
   signal_strength:
     name: Sensor signal
+  # Diagnostics: which sensor is used, what else is heard, whether the radio works.
+  active_sensor_id:
+    name: Sensor ID
+  foreign_sensor_id:
+    name: Other sensor heard
+  packets_received:
+    name: Packets received
+  packets_rejected:
+    name: Packets rejected
+  packets_foreign:
+    name: Packets from other sensors
+  packets_other:
+    name: Packets of other types
+  radio_ok:
+    name: Radio
+
+button:
+  # After the array's batteries are changed it sends with a new ID.
+  - platform: template
+    name: Relearn sensor
+    entity_category: config
+    on_press:
+      - lambda: id(wh65).relearn();
+  - platform: restart
+    name: Restart

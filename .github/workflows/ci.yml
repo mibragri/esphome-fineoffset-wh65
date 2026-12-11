@@ -16,16 +16,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Decoder host tests
+      - name: Decoder, component and rtl_433 differential tests
         run: tests/run.sh
 
-  esphome-compile:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install "ruff==0.17.7"
+      - run: ruff check components tests/config_test.py
+      - run: ruff format --check components tests/config_test.py
+
+  esphome:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        esphome: ["==2026.11.3", ""]
-    name: esphome-compile (${{ matrix.esphome || 'latest' }})
+        # The oldest release example.yaml allows (min_version) and the latest one.
+        esphome: ["==2026.11.0", ""]
+    name: esphome (${{ matrix.esphome || 'latest' }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -37,7 +49,7 @@ jobs:
         run: |
           key=$(python -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')
           printf 'wifi_ssid: "ci"\nwifi_password: "ci-placeholder"\napi_encryption_key: "%s"\n' "$key" > secrets.yaml
-      - name: Validate
-        run: esphome config example.yaml > /dev/null
+      - name: Configuration checks
+        run: python tests/config_test.py
       - name: Compile
         run: esphome compile example.yaml

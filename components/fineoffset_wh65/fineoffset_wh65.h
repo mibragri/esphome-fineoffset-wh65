@@ -7,9 +7,15 @@
 #include "esphome/components/cc1101/cc1101.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
 #include "wh65_decode.h"
 
 namespace esphome::fineoffset_wh65 {
+
+// Valid packets in a row with the same ID before that ID is learned.
+static constexpr uint8_t LEARN_PACKETS = 3;
+// How often counters and radio status are published.
+static constexpr uint32_t STATS_INTERVAL_MS = 60000;
 
 class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
  public:
@@ -20,9 +26,15 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
 
   void on_packet(const std::vector<uint8_t> &packet, float freq_offset, float rssi, uint8_t lqi) override;
 
+  /// Forget the learned sensor ID; the next LEARN_PACKETS packets of one ID are learned.
+  /// For a battery change. Does nothing when sensor_id is fixed in the configuration.
+  void relearn();
+
+  void set_radio(cc1101::CC1101Component *radio) { this->radio_ = radio; }
   void set_sensor_id(uint8_t id) {
     this->fixed_id_ = true;
     this->id_ = id;
+    this->have_id_ = true;
   }
   void set_timeout(uint32_t ms) { this->timeout_ms_ = ms; }
 
@@ -37,22 +49,38 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   void set_signal_strength_sensor(sensor::Sensor *s) { this->signal_strength_ = s; }
   void set_battery_low_binary_sensor(binary_sensor::BinarySensor *s) { this->battery_low_ = s; }
 
+  void set_sensor_id_sensor(sensor::Sensor *s) { this->sensor_id_sensor_ = s; }
+  void set_foreign_sensor_id_sensor(sensor::Sensor *s) { this->foreign_id_sensor_ = s; }
+  void set_packets_received_sensor(sensor::Sensor *s) { this->packets_received_ = s; }
+  void set_packets_rejected_sensor(sensor::Sensor *s) { this->packets_rejected_ = s; }
+  void set_packets_foreign_sensor(sensor::Sensor *s) { this->packets_foreign_ = s; }
+  void set_packets_other_sensor(sensor::Sensor *s) { this->packets_other_ = s; }
+  void set_radio_ok_binary_sensor(binary_sensor::BinarySensor *s) { this->radio_ok_ = s; }
+
  protected:
-  bool accept_id_(uint8_t id, uint32_t now);
+  bool accept_id_(uint8_t id);
   void publish_(const fineoffset::Wh65Reading &r, float rssi);
   void publish_stale_();
+  void publish_stats_();
+  void store_id_(bool valid);
+
+  cc1101::CC1101Component *radio_{nullptr};
+  ESPPreferenceObject pref_;
 
   bool fixed_id_{false};
   bool have_id_{false};
   uint8_t id_{0};
+  uint8_t candidate_id_{0};
+  uint8_t candidate_count_{0};
   uint32_t timeout_ms_{300000};
   uint32_t last_ok_ms_{0};
-  bool stale_{true};
+  bool stale_{true};  // no current value; last_ok_ms_ is meaningful only while false
+  bool warned_foreign_{false};
 
   uint32_t ok_count_{0};
-  uint32_t crc_errors_{0};
+  uint32_t bad_check_count_{0};
   uint32_t foreign_count_{0};
-  uint32_t other_family_{0};
+  uint32_t other_family_count_{0};
 
   sensor::Sensor *temperature_{nullptr};
   sensor::Sensor *humidity_{nullptr};
@@ -64,6 +92,14 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   sensor::Sensor *illuminance_{nullptr};
   sensor::Sensor *signal_strength_{nullptr};
   binary_sensor::BinarySensor *battery_low_{nullptr};
+
+  sensor::Sensor *sensor_id_sensor_{nullptr};
+  sensor::Sensor *foreign_id_sensor_{nullptr};
+  sensor::Sensor *packets_received_{nullptr};
+  sensor::Sensor *packets_rejected_{nullptr};
+  sensor::Sensor *packets_foreign_{nullptr};
+  sensor::Sensor *packets_other_{nullptr};
+  binary_sensor::BinarySensor *radio_ok_{nullptr};
 };
 
 }  // namespace esphome::fineoffset_wh65

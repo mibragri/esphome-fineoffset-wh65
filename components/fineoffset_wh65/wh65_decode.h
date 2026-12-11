@@ -16,6 +16,12 @@
 // (wind 0.51 m/s per count, rain 0.254 mm per tip). A WH24 array would be
 // decoded with wrong wind and rain values; it is not supported.
 //
+// Values outside the ranges rtl_433 documents for this sensor (temperature
+// -40..60 C, wind direction 0..359 deg, UV raw 0..20000, light 0..300000 lx;
+// fineoffset.c lines 381-407) and humidity above 100 % are reported as
+// missing rather than passed on, unlike rtl_433, which only drops the
+// all-ones markers.
+//
 // No ESPHome dependency, so it builds in host tests.
 
 #pragma once
@@ -43,7 +49,7 @@ struct Wh65Reading {
   float wind_speed_ms = 0;  // average
   bool has_gust = false;
   float gust_ms = 0;
-  uint16_t rain_raw = 0;    // tip counter, wraps at 65535, resets on battery change
+  uint16_t rain_raw = 0;    // tip counter, wraps at 65535; reset only by a cold start (rtl_433 fineoffset.c:284)
   float rain_mm = 0;
   bool has_uv = false;
   uint16_t uv_raw = 0;
@@ -96,14 +102,14 @@ inline Wh65Result decode_wh65(const uint8_t *b, size_t len, Wh65Reading &r) {
   r.battery_low = (b[3] & 0x08) != 0;
 
   const uint16_t wind_dir = uint16_t(b[2] | (b[3] & 0x80) << 1);
-  r.has_wind_dir = wind_dir != 0x1ff;
+  r.has_wind_dir = wind_dir <= 359;  // 0x1ff marks missing
   r.wind_dir_deg = wind_dir;
 
   const uint16_t temp_raw = uint16_t((b[3] & 0x07) << 8 | b[4]);
-  r.has_temperature = temp_raw != 0x7ff;
+  r.has_temperature = temp_raw <= 1000;  // -40.0 .. 60.0 C; 0x7ff marks missing
   r.temperature_c = (int(temp_raw) - 400) * 0.1f;
 
-  r.has_humidity = b[5] != 0xff;
+  r.has_humidity = b[5] <= 100;  // 0xff marks missing
   r.humidity = b[5];
 
   const uint16_t wind_raw = uint16_t(b[6] | (b[3] & 0x10) << 4);
@@ -117,11 +123,11 @@ inline Wh65Result decode_wh65(const uint8_t *b, size_t len, Wh65Reading &r) {
   r.rain_mm = r.rain_raw * 0.254f;
 
   r.uv_raw = uint16_t(b[10] << 8 | b[11]);
-  r.has_uv = r.uv_raw != 0xffff;
+  r.has_uv = r.uv_raw <= 20000;  // 0xffff marks missing
   r.uv_index = uv_index_from_raw(r.uv_raw);
 
   const uint32_t light_raw = uint32_t(b[12]) << 16 | uint32_t(b[13]) << 8 | b[14];
-  r.has_light = light_raw != 0xffffff;
+  r.has_light = light_raw <= 3000000;  // 300000.0 lx; 0xffffff marks missing
   r.light_lux = light_raw * 0.1f;
   return Wh65Result::OK;
 }

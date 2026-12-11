@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host tests for wh65_decode.h. Expected values come from the examples in the
-// rtl_433 source comment (fineoffset.c, commit 1900be5a1, lines 248-258), not
-// from the decoder under test.
+// Host tests for wh65_decode.h. Inputs are the example payloads in the rtl_433
+// source comment (fineoffset.c, commit 1900be5a1, lines 248-258) and payloads
+// built from its field layout (lines 261-278). Expected values: for the WH24
+// example from rtl_433's printed reading; for the WH65 example rtl_433 prints
+// none, so they are worked out by hand from the layout; documented ranges from
+// lines 381-407. tests/differential compares against rtl_433's own code.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -105,6 +108,41 @@ int main() {
     Wh65Reading r;
     CHECK(decode_wh65(b, 17, r) == Wh65Result::OK);
     CHECK(near(r.temperature_c, -10.0f));
+  }
+  {  // Light and UV with distinct bytes: tells scale and byte order apart (LL LL LL, UU UU big-endian)
+    uint8_t b[17] = {0x24, 0x01, 0, 0, 0x58, 50, 0, 0, 0, 0, 0x07, 0xD0, 0x01, 0x23, 0x45, 0, 0};
+    seal(b);  // light raw 0x012345 = 74565 -> 7456.5 lx; uv raw 0x07D0 = 2000 -> UVI 4 (1571-2017)
+    Wh65Reading r;
+    CHECK(decode_wh65(b, 17, r) == Wh65Result::OK);
+    CHECK(r.has_light && near(r.light_lux, 7456.5f));
+    CHECK(r.has_uv && r.uv_raw == 2000 && r.uv_index == 4);
+  }
+  {  // Battery flag is bit 3 of byte 3 alone (rtl_433: low_battery = (b[3] & 0x08) >> 3)
+    uint8_t b[17] = {0x24, 0x01, 0, 0x08 | 0x02, 0x58, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    seal(b);
+    Wh65Reading r;
+    CHECK(decode_wh65(b, 17, r) == Wh65Result::OK && r.battery_low && near(r.temperature_c, 20.0f));
+    b[3] = 0x04 | 0x02;  // temperature bits only
+    seal(b);
+    CHECK(decode_wh65(b, 17, r) == Wh65Result::OK && !r.battery_low);
+  }
+  {  // Documented ranges (rtl_433 lines 381-407): inside is a value, outside is missing
+    Wh65Reading r;
+    uint8_t b[17];
+    auto make = [&](uint16_t temp_raw, uint8_t hum, uint16_t dir, uint16_t uv, uint32_t light) {
+      uint8_t v[17] = {0x24, 0x01, uint8_t(dir), uint8_t((dir & 0x100) >> 1 | (temp_raw >> 8)), uint8_t(temp_raw),
+                       hum, 0, 0, 0, 0, uint8_t(uv >> 8), uint8_t(uv), uint8_t(light >> 16), uint8_t(light >> 8),
+                       uint8_t(light), 0, 0};
+      std::memcpy(b, v, 17);
+      seal(b);
+      return decode_wh65(b, 17, r) == Wh65Result::OK;
+    };
+    CHECK(make(0, 0, 0, 0, 0) && r.has_temperature && near(r.temperature_c, -40.0f) && r.has_humidity);
+    CHECK(make(1000, 100, 359, 20000, 3000000));
+    CHECK(r.has_temperature && near(r.temperature_c, 60.0f) && r.has_humidity && r.humidity == 100);
+    CHECK(r.has_wind_dir && r.wind_dir_deg == 359 && r.has_uv && r.has_light && near(r.light_lux, 300000.0f));
+    CHECK(make(1001, 101, 360, 20001, 3000001));
+    CHECK(!r.has_temperature && !r.has_humidity && !r.has_wind_dir && !r.has_uv && !r.has_light);
   }
   {  // UV index table edges (rtl_433 table)
     CHECK(uv_index_from_raw(0) == 0);

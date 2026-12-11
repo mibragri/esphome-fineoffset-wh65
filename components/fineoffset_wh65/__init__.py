@@ -1,12 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Fine Offset WH65 receiver on top of ESPHome's cc1101 packet mode."""
 
 import esphome.codegen as cg
-from esphome.components import binary_sensor, cc1101, sensor
 import esphome.config_validation as cv
+import esphome.final_validate as fv
+from esphome.components import binary_sensor, cc1101, sensor
 from esphome.const import (
     CONF_ID,
     CONF_TIMEOUT,
     DEVICE_CLASS_BATTERY,
+    DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_HUMIDITY,
     DEVICE_CLASS_ILLUMINANCE,
     DEVICE_CLASS_PRECIPITATION,
@@ -26,6 +29,7 @@ from esphome.const import (
     UNIT_MILLIMETER,
     UNIT_PERCENT,
 )
+from esphome.core import TimePeriod
 
 DEPENDENCIES = ["cc1101"]
 AUTO_LOAD = ["sensor", "binary_sensor"]
@@ -42,18 +46,40 @@ CONF_UV_INDEX = "uv_index"
 CONF_ILLUMINANCE = "illuminance"
 CONF_BATTERY_LOW = "battery_low"
 CONF_SIGNAL_STRENGTH = "signal_strength"
+CONF_ACTIVE_SENSOR_ID = "active_sensor_id"
+CONF_FOREIGN_SENSOR_ID = "foreign_sensor_id"
+CONF_PACKETS_RECEIVED = "packets_received"
+CONF_PACKETS_REJECTED = "packets_rejected"
+CONF_PACKETS_FOREIGN = "packets_foreign"
+CONF_PACKETS_OTHER = "packets_other"
+CONF_RADIO_OK = "radio_ok"
+
+# The WH65 sends about every 16 s (rtl_433 fineoffset.c). A shorter timeout
+# would blank the values between two regular packets.
+MIN_TIMEOUT = TimePeriod(seconds=60)
 
 ns = cg.esphome_ns.namespace("fineoffset_wh65")
 FineOffsetWh65 = ns.class_("FineOffsetWh65", cg.Component)
+
+
+def _counter_schema():
+    return sensor.sensor_schema(
+        accuracy_decimals=0,
+        state_class=STATE_CLASS_TOTAL_INCREASING,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    )
+
 
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(FineOffsetWh65),
         cv.GenerateID(CONF_CC1101_ID): cv.use_id(cc1101.CC1101Component),
-        # Without sensor_id the first valid sensor is learned; after a silent
-        # period of `timeout` a new ID is accepted (battery change).
+        # Without sensor_id the first ID heard three times in a row is learned
+        # and kept across restarts; it changes only through relearn().
         cv.Optional(CONF_SENSOR_ID): cv.hex_uint8_t,
-        cv.Optional(CONF_TIMEOUT, default="5min"): cv.positive_time_period_milliseconds,
+        cv.Optional(CONF_TIMEOUT, default="5min"): cv.All(
+            cv.positive_time_period_milliseconds, cv.Range(min=MIN_TIMEOUT)
+        ),
         cv.Optional(CONF_TEMPERATURE): sensor.sensor_schema(
             unit_of_measurement=UNIT_CELSIUS,
             accuracy_decimals=1,
@@ -111,6 +137,22 @@ CONFIG_SCHEMA = cv.Schema(
             state_class=STATE_CLASS_MEASUREMENT,
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
+        cv.Optional(CONF_ACTIVE_SENSOR_ID): sensor.sensor_schema(
+            accuracy_decimals=0,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
+        cv.Optional(CONF_FOREIGN_SENSOR_ID): sensor.sensor_schema(
+            accuracy_decimals=0,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
+        cv.Optional(CONF_PACKETS_RECEIVED): _counter_schema(),
+        cv.Optional(CONF_PACKETS_REJECTED): _counter_schema(),
+        cv.Optional(CONF_PACKETS_FOREIGN): _counter_schema(),
+        cv.Optional(CONF_PACKETS_OTHER): _counter_schema(),
+        cv.Optional(CONF_RADIO_OK): binary_sensor.binary_sensor_schema(
+            device_class=DEVICE_CLASS_CONNECTIVITY,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -124,6 +166,50 @@ _SENSORS = (
     CONF_UV_INDEX,
     CONF_ILLUMINANCE,
     CONF_SIGNAL_STRENGTH,
+    CONF_ACTIVE_SENSOR_ID,
+    CONF_FOREIGN_SENSOR_ID,
+    CONF_PACKETS_RECEIVED,
+    CONF_PACKETS_REJECTED,
+    CONF_PACKETS_FOREIGN,
+    CONF_PACKETS_OTHER,
+)
+_SETTER = {
+    CONF_ACTIVE_SENSOR_ID: "set_sensor_id_sensor",
+    CONF_FOREIGN_SENSOR_ID: "set_foreign_sensor_id_sensor",
+}
+
+# What the decoder needs from the referenced cc1101 component. Anything else
+# fails silently on the air: no packet ever reaches the decoder, or only noise.
+_RADIO_REQUIREMENTS = {
+    "packet_mode": True,
+    "packet_length": 17,
+    "crc_enable": False,
+    "whitening": False,
+    "sync_mode": "16/16",
+    "sync1": 0x2D,
+    "sync0": 0xD4,
+}
+
+
+def _check_radio(radio_config):
+    for key, wanted in _RADIO_REQUIREMENTS.items():
+        if radio_config.get(key) != wanted:
+            shown = f"0x{wanted:02X}" if key.startswith("sync") and key != "sync_mode" else wanted
+            raise cv.Invalid(
+                f"fineoffset_wh65 needs '{key}: {shown}' on the cc1101 component",
+                path=[key],
+            )
+    if radio_config.get("modulation_type") not in ("2-FSK", "GFSK"):
+        raise cv.Invalid(
+            "fineoffset_wh65 needs 'modulation_type: 2-FSK' on the cc1101 component",
+            path=["modulation_type"],
+        )
+    return radio_config
+
+
+FINAL_VALIDATE_SCHEMA = cv.Schema(
+    {cv.Required(CONF_CC1101_ID): fv.id_declaration_match_schema(_check_radio)},
+    extra=cv.ALLOW_EXTRA,
 )
 
 
@@ -132,13 +218,15 @@ async def to_code(config):
     await cg.register_component(var, config)
     radio = await cg.get_variable(config[CONF_CC1101_ID])
     cg.add(radio.register_listener(var))
+    cg.add(var.set_radio(radio))
     if CONF_SENSOR_ID in config:
         cg.add(var.set_sensor_id(config[CONF_SENSOR_ID]))
     cg.add(var.set_timeout(config[CONF_TIMEOUT]))
     for key in _SENSORS:
         if key in config:
             sens = await sensor.new_sensor(config[key])
-            cg.add(getattr(var, f"set_{key}_sensor")(sens))
-    if CONF_BATTERY_LOW in config:
-        bs = await binary_sensor.new_binary_sensor(config[CONF_BATTERY_LOW])
-        cg.add(var.set_battery_low_binary_sensor(bs))
+            cg.add(getattr(var, _SETTER.get(key, f"set_{key}_sensor"))(sens))
+    for key in (CONF_BATTERY_LOW, CONF_RADIO_OK):
+        if key in config:
+            bs = await binary_sensor.new_binary_sensor(config[key])
+            cg.add(getattr(var, f"set_{key}_binary_sensor")(bs))

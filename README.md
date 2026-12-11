@@ -2,28 +2,39 @@
 
 Receive a Fine Offset WH65 7-in-1 outdoor array directly with an ESP32 and a CC1101 radio, without a vendor gateway. The array is sold by Ecowitt and other brands. The component builds on ESPHome's own [`cc1101`](https://esphome.io/components/cc1101/) component in packet mode and adds the WH65 decoder.
 
-**Status: early.** The decoder is tested on the host against the example packets in rtl_433. Reception on radio hardware is not yet validated.
+**Status: early.** The decoder agrees with rtl_433's own decoder on about 1.2 million generated packets (see Tests). Reception on radio hardware is not yet validated, and the radio settings below are not yet measured.
 
 ## Why
 
 Gateways of the GW1100 series are affected by [CVE-2022-35122](https://nvd.nist.gov/vuln/detail/CVE-2022-35122): device and Wi-Fi passwords can be read without authentication. This component lets you take the gateway off your network and receive the outdoor array with firmware you build yourself. The example configuration has no web server, no captive portal and no MQTT. The native API and OTA updates are encrypted.
 
+**The radio link itself is not authenticated.** Anyone in range can transmit packets in this format. The component therefore learns one sensor ID and never changes it on its own (see below), and it drops values outside the sensor's documented ranges. Do not let anything with physical effect rely on these readings alone.
+
 ## What you get
 
 | Sensor | Unit | Notes |
 |---|---|---|
-| `temperature` | °C | |
-| `humidity` | % | |
+| `temperature` | °C | −40 to 60 °C; outside that the value is unknown |
+| `humidity` | % | up to 100 % |
 | `wind_speed` | m/s | average |
 | `wind_gust` | m/s | |
-| `wind_direction` | ° | |
-| `rain` | mm | tip counter as `total_increasing`; it resets when the array's batteries are changed |
+| `wind_direction` | ° | 0 to 359° |
+| `rain` | mm | the array's tip counter, as `total_increasing`; it restarts only after a cold start of the array |
 | `uv_index` | | from the raw UV value, using rtl_433's table |
-| `illuminance` | lx | |
+| `illuminance` | lx | up to 300,000 lx |
 | `battery_low` | | binary sensor |
 | `signal_strength` | dBm | RSSI of the last accepted packet, useful for placing the antenna |
 
-Every sensor is optional. If no valid packet arrives within `timeout` (default 5 min), all values become unknown, so automations do not act on stale data.
+Diagnostics, all optional:
+
+| Option | What it shows |
+|---|---|
+| `active_sensor_id` | the sensor ID in use |
+| `foreign_sensor_id` | the last other ID heard, for example a neighbour's array, or yours after a battery change |
+| `packets_received`, `packets_rejected`, `packets_foreign`, `packets_other` | counters, published every minute: accepted, checksum errors, other IDs, other Fine Offset device types |
+| `radio_ok` | binary sensor; off when ESPHome's `cc1101` component has failed, for example because the module is not found |
+
+If no valid packet arrives within `timeout` (default 5 min, at least 60 s; the array sends about every 16 s), every value becomes unknown, including `battery_low`, so automations do not act on stale data.
 
 ## Hardware
 
@@ -44,11 +55,11 @@ Example wiring (ESP32-S3):
 
 ## Configuration
 
-See [`example.yaml`](example.yaml) for a complete configuration. The parts specific to this component:
+See [`example.yaml`](example.yaml) for a complete configuration. Pin a released version:
 
 ```yaml
 external_components:
-  - source: github://mibragri/esphome-fineoffset-wh65@main
+  - source: github://mibragri/esphome-fineoffset-wh65@v0.2.0
     components: [fineoffset_wh65]
 
 cc1101:
@@ -58,6 +69,7 @@ cc1101:
   packet_length: 17
 
 fineoffset_wh65:
+  id: wh65
   cc1101_id: radio
   # sensor_id: 0x5A   # optional, see below
   # timeout: 5min
@@ -65,21 +77,32 @@ fineoffset_wh65:
     name: Temperature
   wind_gust:
     name: Wind gust
+
+button:
+  - platform: template
+    name: Relearn sensor
+    on_press:
+      - lambda: id(wh65).relearn();
 ```
 
-**Radio settings.** Fine Offset sensors use 2-FSK at about 17.24 kbit/s with the sync word 0x2DD4. Use 868.35 MHz rather than 868.3 MHz: a receiver tuned exactly to 868.3 MHz sits on one FSK tone and was reported deaf ([rtl_433 #2072](https://github.com/merbanan/rtl_433/issues/2072)). The WH65 payload after the sync word is 17 bytes.
+**Radio settings.** Fine Offset sensors use 2-FSK at about 17.24 kbit/s with the sync word 0x2DD4 (rtl_433). The WH65 payload after the sync word is 17 bytes. The CC1101's carrier has to sit between the two FSK tones; for 868 MHz sensors these were reported at about 868.3 and 868.4 MHz ([rtl_433 #2072](https://github.com/merbanan/rtl_433/issues/2072), measured on a WS90 with an SDR), hence 868.35 MHz. The deviation of 35 kHz is an assumption until measured. The component checks at build time that the referenced `cc1101` uses packet mode, a length of 17, sync word 2D D4 with 16/16 sync, 2-FSK, and no CRC or whitening, because any other setting fails silently on air.
 
-**Sensor ID.** The array picks a new ID whenever its batteries are changed. Without `sensor_id`, the component learns the ID of the first valid packet. If that sensor stays silent for longer than `timeout` and a different ID appears, it switches to the new ID and logs a warning. While your sensor is alive, packets from other WH65 arrays in range are ignored. Set `sensor_id` to pin one ID.
+**Sensor ID.** The array picks a new ID whenever its batteries are changed. With `sensor_id` set, only that ID is used. Without it, the component learns the first ID it hears three times in a row and keeps it across restarts. **It never switches on its own**, not even while your sensor is silent, so a neighbour's or a spoofed array cannot take over. After a battery change, call `relearn()` (the button in the example); the component then learns the next ID heard three times in a row. Other IDs are counted and shown in `foreign_sensor_id`.
 
 **WH24 is not supported.** WH24, WH65 and WS69 share the family code 0x24. rtl_433 tells them apart by preamble length, which a packet-mode radio does not deliver. This component always applies the WH65 factors: 0.51 m/s per wind count and 0.254 mm per rain tip.
 
 ## Tests
 
 ```sh
-tests/run.sh
+tests/run.sh          # host tests, any sanitizer finding fails the run
+tests/config_test.py  # needs esphome; checks that wrong radio settings are rejected
 ```
 
-The host tests decode the example payloads from rtl_433's source and check checksum rejection and value edges. CI also compiles `example.yaml` against the pinned ESPHome version and against the latest release every week, to catch breaking ESPHome changes early.
+- `tests/test_wh65_decode.cpp`: rtl_433's example payloads and payloads built from its field layout, including range limits.
+- `tests/test_component.cpp`: ID learning, restart, no automatic switch, relearn, timeout, clock wrap, diagnostics, against stand-in ESPHome headers.
+- `tests/differential/`: runs rtl_433's own WH24/WH65 decoder, copied unchanged, next to this one on about 1.2 million generated frames (valid, random, single and double bit errors, every UV and temperature value). The only allowed difference is the range limit above.
+
+CI runs all of them and compiles `example.yaml` against the oldest supported ESPHome release (2026.11.0) and the latest one, also weekly, to catch breaking ESPHome changes early.
 
 ## Credits and licence
 
