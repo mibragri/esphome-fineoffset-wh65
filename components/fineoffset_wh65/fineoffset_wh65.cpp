@@ -24,7 +24,7 @@ void FineOffsetWh65::setup() {
   if (this->fixed_id_) {
     // A pin replaces any learned ID; clear it so removing the pin later starts afresh.
     if (have_stored)
-      this->store_id_(false);
+      this->store_id_(0);
   } else if (have_stored) {
     this->id_ = uint8_t(stored & 0xff);
     this->have_id_ = true;
@@ -36,9 +36,14 @@ void FineOffsetWh65::setup() {
 }
 
 void FineOffsetWh65::loop() {
+  const uint32_t now = millis();
+  if (this->store_pending_ && now - this->last_store_ms_ >= STORE_RETRY_MS) {
+    if (this->store_id_(this->pending_value_))
+      ESP_LOGI(TAG, "Sensor ID storage retry succeeded");
+  }
   if (this->stale_)
     return;
-  if (millis() - this->last_ok_ms_ > this->timeout_ms_) {
+  if (now - this->last_ok_ms_ > this->timeout_ms_) {
     ESP_LOGW(TAG, "No valid packet from sensor 0x%02X for %u s, values now unknown", this->id_,
              (unsigned) (this->timeout_ms_ / 1000));
     this->publish_stale_();
@@ -50,7 +55,7 @@ void FineOffsetWh65::dump_config() {
   if (this->fixed_id_) {
     ESP_LOGCONFIG(TAG, "  Sensor ID: 0x%02X (fixed in the configuration)", this->id_);
   } else if (this->have_id_) {
-    ESP_LOGCONFIG(TAG, "  Sensor ID: 0x%02X (learned)", this->id_);
+    ESP_LOGCONFIG(TAG, "  Sensor ID: 0x%02X (%s)", this->id_, this->store_pending_ ? "RAM only" : "learned");
   } else {
     ESP_LOGCONFIG(TAG, "  Sensor ID: not learned yet (needs %u packets, %u s, no other ID for %u s)",
                   (unsigned) LEARN_PACKETS, (unsigned) (LEARN_MIN_MS / 1000), (unsigned) (LEARN_QUIET_MS / 1000));
@@ -64,14 +69,17 @@ void FineOffsetWh65::relearn() {
     return;
   }
   if (this->have_id_) {
-    ESP_LOGI(TAG, "Forgetting sensor ID 0x%02X; learning again", this->id_);
+    ESP_LOGI(TAG, "Restarting learning after sensor ID 0x%02X", this->id_);
   } else {
     ESP_LOGI(TAG, "Restarting learning");
   }
   this->have_id_ = false;
   this->learning_ = false;
+  this->have_untracked_ = false;
+  this->rain_baseline_ = {};
+  this->rain_candidate_ = {};
   this->warned_ambiguous_ = false;  // warn once per learning attempt, not per window
-  this->store_id_(false);
+  this->store_id_(0);
   this->publish_stale_();
   if (this->sensor_id_sensor_ != nullptr)
     this->sensor_id_sensor_->publish_state(NAN);
@@ -85,14 +93,29 @@ void FineOffsetWh65::start_learning_(uint32_t now) {
   this->heard_n_ = 0;
 }
 
-void FineOffsetWh65::store_id_(bool valid) {
-  uint32_t value = valid ? (STORED_VALID | this->id_) : 0;
-  this->pref_.save(&value);
-  global_preferences->sync();
+bool FineOffsetWh65::store_id_(uint32_t value) {
+  if (this->pref_.save(&value) && global_preferences->sync()) {
+    this->store_pending_ = false;
+    return true;
+  }
+  // Only retry the latest request, whether it sets or clears the ID.
+  this->store_pending_ = true;
+  this->pending_value_ = value;
+  this->last_store_ms_ = millis();
+  if (value == 0) {
+    ESP_LOGE(TAG, "Could not clear stored sensor ID. An old ID may return after restart. Retrying in 60 s");
+  } else {
+    ESP_LOGE(TAG, "Could not store sensor ID 0x%02X. Kept in RAM only until restart unless a retry succeeds. "
+                  "Retrying every 60 s",
+             unsigned(value & 0xff));
+  }
+  return false;
 }
 
 // Drops IDs not heard for LEARN_QUIET_MS.
 void FineOffsetWh65::forget_quiet_ids_(uint32_t now) {
+  if (this->have_untracked_ && now - this->last_untracked_ms_ > LEARN_QUIET_MS)
+    this->have_untracked_ = false;
   uint8_t kept = 0;
   for (uint8_t i = 0; i < this->heard_n_; ++i) {
     if (now - this->heard_[i].last_ms <= LEARN_QUIET_MS)
@@ -101,7 +124,8 @@ void FineOffsetWh65::forget_quiet_ids_(uint32_t now) {
   this->heard_n_ = kept;
 }
 
-// The ID is learned once and kept across restarts. It never changes on its own:
+// The ID is learned once and kept across restarts after a successful save and sync.
+// It never changes on its own:
 // a different ID is counted and shown as foreign, even while our sensor is silent,
 // so a neighbour's or a spoofed array cannot take over. While learning, an ID is
 // taken only if no other ID was heard for LEARN_QUIET_MS; with two arrays in range
@@ -126,8 +150,11 @@ bool FineOffsetWh65::accept_id_(uint8_t id, uint32_t now) {
     if (heard->count < 255)
       heard->count++;
     heard->last_ms = now;
+  } else {
+    this->have_untracked_ = true;
+    this->last_untracked_ms_ = now;
   }
-  if (heard == nullptr || this->heard_n_ > 1) {  // another ID heard within LEARN_QUIET_MS
+  if (this->have_untracked_ || this->heard_n_ > 1) {
     for (uint8_t i = 0; i < this->heard_n_; ++i) {
       if (this->heard_[i].id != id && this->foreign_id_sensor_ != nullptr) {
         this->foreign_id_sensor_->publish_state(this->heard_[i].id);
@@ -150,10 +177,10 @@ bool FineOffsetWh65::accept_id_(uint8_t id, uint32_t now) {
   this->id_ = id;
   this->have_id_ = true;
   this->learning_ = false;
-  this->store_id_(true);
+  if (this->store_id_(STORED_VALID | id))
+    ESP_LOGI(TAG, "Learned sensor ID 0x%02X", id);
   if (this->foreign_id_sensor_ != nullptr)
     this->foreign_id_sensor_->publish_state(NAN);
-  ESP_LOGI(TAG, "Learned sensor ID 0x%02X", id);
   return true;
 }
 
@@ -218,12 +245,37 @@ void FineOffsetWh65::publish_(const Wh65Reading &r, float rssi) {
   pub(this->wind_speed_, r.has_wind_speed, r.wind_speed_ms);
   pub(this->wind_gust_, r.has_gust, r.gust_ms);
   pub(this->wind_direction_, r.has_wind_dir, r.wind_dir_deg);
-  pub(this->rain_, true, r.rain_mm);
+  if (this->rain_ != nullptr)
+    this->publish_rain_(r, this->last_ok_ms_);
   pub(this->uv_index_, r.has_uv, r.uv_index);
   pub(this->illuminance_, r.has_light, r.light_lux);
   pub(this->signal_strength_, true, rssi);
   if (this->battery_low_ != nullptr)
     this->battery_low_->publish_state(r.battery_low);
+}
+
+void FineOffsetWh65::publish_rain_(const Wh65Reading &r, uint32_t now) {
+  auto plausible = [&](const RainSample &from) {
+    const uint16_t delta = uint16_t(r.rain_raw - from.tips);  // counter wraps at 65536
+    return from.valid && delta <= RAIN_MARGIN_TIPS + (now - from.ms) / RAIN_MS_PER_TIP;
+  };
+  const RainSample current{now, r.rain_raw, true};
+  // Prefer continuity with the accepted total over a single outlier.
+  if (!plausible(this->rain_baseline_)) {
+    if (!plausible(this->rain_candidate_)) {
+      this->rain_candidate_ = current;
+      return;
+    }
+    if (this->rain_baseline_.valid) {
+      ESP_LOGW(TAG, "Confirmed rain counter change from %u to %u tips", this->rain_baseline_.tips, r.rain_raw);
+      // Report both readings of a confirmed reset, but never a provisional drop.
+      if (this->rain_candidate_.tips < this->rain_baseline_.tips && this->rain_candidate_.tips != r.rain_raw)
+        this->rain_->publish_state(this->rain_candidate_.tips * 0.254f);
+    }
+  }
+  this->rain_candidate_ = {};
+  this->rain_baseline_ = current;
+  this->rain_->publish_state(r.rain_mm);
 }
 
 void FineOffsetWh65::publish_stale_() {

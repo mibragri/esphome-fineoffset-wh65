@@ -26,9 +26,10 @@ Preferences *global_preferences = &g_preferences_instance;
 using namespace esphome;
 using fineoffset_wh65::FineOffsetWh65;
 
-static int failures = 0;
+static int checks = 0, failures = 0;
 #define CHECK(cond)                                                \
   do {                                                             \
+    ++checks;                                                      \
     if (!(cond)) {                                                 \
       std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);  \
       ++failures;                                                  \
@@ -115,6 +116,11 @@ struct Rig {
     g_now += SEND_INTERVAL_MS;
     c->on_packet(p, 1500.0f, -80.0f, 40);
     c->loop();
+  }
+  void rain_packet(uint16_t tips) {
+    Fields f;
+    f.rain = tips;
+    rx(packet(f));
   }
   void learn(uint8_t id) {
     for (int i = 0; i < PACKETS_TO_LEARN; ++i)
@@ -213,13 +219,33 @@ int main() {
   {  // More IDs than slots: nothing learned; once they are gone for 30 minutes ours is.
     fresh_start();
     Rig r;
+    g_now = 0u - 150 * SEND_INTERVAL_MS;  // wrap during the quiet period
     for (int round = 0; round < 20; ++round)
       for (uint8_t id : {0x5A, 0x11, 0x22, 0x33, 0x44, 0x55})
         r.rx(packet_from(id));
     CHECK(r.temp.hist.empty() && std::isnan(r.active.state));
-    for (int i = 0; i < 120; ++i)
+    // At 230 the last tracked competitor (117) has expired, but 119 blocks through 231.
+    for (int i = 120; i <= 231; ++i) {
       r.rx(packet_from(0x5A));
-    CHECK(r.active.state == 0x5A);
+      CHECK(r.temp.hist.empty() && std::isnan(r.active.state) && g_prefs.saves == 0);
+    }
+    r.rx(packet_from(0x5A));  // index 232
+    CHECK(r.active.state == 0x5A && g_prefs.syncs == 1);
+  }
+  {  // An untracked ID blocks at exactly 30 minutes, but relearn clears the sighting.
+    fresh_start();
+    Rig r;
+    for (uint8_t id : {0x5A, 0x11, 0x22, 0x33, 0x44})
+      r.rx(packet_from(id));
+    r.rx(packet_from(0x5A));
+    r.idle(QUIET_MS - 2 * SEND_INTERVAL_MS);
+    r.rx(packet_from(0x5A));
+    CHECK(std::isnan(r.active.state));
+    for (uint8_t id : {0x11, 0x22, 0x33, 0x44})
+      r.rx(packet_from(id));  // refresh the untracked sighting just before relearn
+    r.c->relearn();
+    r.learn(0x77);
+    CHECK(r.active.state == 0x77);
   }
   {  // relearn() while learning with two arrays: starts over and may warn again.
     fresh_start();
@@ -251,6 +277,79 @@ int main() {
     CHECK(log_count("after a battery change use relearn") == 0);  // not "silent": not heard yet since boot
     r2.rx(packet_from(0x5A));
     CHECK(r2.temp.hist.size() == 1);
+  }
+  for (bool fail_sync : {false, true}) {  // Neither save nor sync failure confirms a learned ID.
+    fresh_start();
+    g_now = 0u - PACKETS_TO_LEARN * SEND_INTERVAL_MS - 30000;
+    g_prefs.fail_save = !fail_sync;
+    g_prefs.fail_sync = fail_sync;
+    Rig r;
+    r.learn(0x5A);
+    CHECK(log_count("E Could not store sensor ID 0x5A") == 1 && log_count("only until restart") == 1);
+    CHECK(log_count("I Learned sensor ID") == 0);
+    CHECK(g_prefs.data.empty() && g_prefs.saves == 1);
+    CHECK(r.active.state == 0x5A && r.temp.state == 20.0f);
+    Rig before_retry;
+    CHECK(std::isnan(before_retry.active.state));
+    r.rx(packet_from(0x11));
+    CHECK(r.temp.hist.size() == 1 && r.foreign.state == 0x11);
+    g_prefs.fail_save = g_prefs.fail_sync = false;
+    r.idle(59999 - SEND_INTERVAL_MS);
+    CHECK(g_prefs.saves == 1 && g_prefs.data.empty());
+    r.idle(1);
+    CHECK(g_prefs.saves == 2 && !g_prefs.data.empty());
+    r.idle(60000);
+    CHECK(g_prefs.saves == 2 && log_count("I Sensor ID storage retry succeeded") == 1);
+    Rig reboot;
+    CHECK(reboot.active.state == 0x5A);
+  }
+  {  // A failed clear is retried even while stale, with a minute between attempts.
+    fresh_start();
+    Rig r;
+    r.learn(0x5A);
+    g_prefs.fail_sync = true;
+    r.c->relearn();
+    CHECK(std::isnan(r.active.state) && log_count("E Could not clear stored sensor ID") == 1);
+    Rig before_retry;
+    CHECK(before_retry.active.state == 0x5A);
+    r.idle(60000);
+    CHECK(g_prefs.saves == 3);
+    g_prefs.fail_sync = false;
+    r.idle(59999);
+    CHECK(g_prefs.saves == 3);
+    r.idle(1);
+    CHECK(g_prefs.saves == 4 && log_count("I Sensor ID storage retry succeeded") == 1);
+    Rig after_retry;
+    CHECK(std::isnan(after_retry.active.state));
+  }
+  {  // A pin stays active while clearing an earlier ID is retried.
+    fresh_start();
+    Rig original;
+    original.learn(0x11);
+    g_prefs.fail_save = true;
+    Rig pinned(0x5A);
+    CHECK(pinned.active.state == 0x5A && log_count("E Could not clear stored sensor ID") == 1);
+    g_prefs.fail_save = false;
+    pinned.idle(60000);
+    Rig unpinned;
+    CHECK(std::isnan(unpinned.active.state));
+  }
+  {  // Relearning supersedes a pending write. A failed load looks like an empty store.
+    fresh_start();
+    Rig r;
+    g_prefs.fail_save = true;
+    r.learn(0x5A);
+    g_prefs.fail_save = false;
+    r.c->relearn();
+    r.idle(60000);
+    CHECK(g_prefs.saves == 2);
+    r.learn(0x77);
+    g_prefs.fail_load = true;
+    Rig unreadable;
+    CHECK(std::isnan(unreadable.active.state));
+    g_prefs.fail_load = false;
+    Rig readable;
+    CHECK(readable.active.state == 0x77);
   }
   {  // Sensor ID 0x00 is a valid ID, also after a restart.
     fresh_start();
@@ -373,6 +472,68 @@ int main() {
     r.rx(packet(f));
     CHECK(std::isnan(r.temp.state) && std::isnan(r.hum.state));
   }
+  {  // No rain until confirmed. A lone zero or large jump must leave the total unchanged.
+    fresh_start();
+    Rig r(0x5A);
+    r.rain_packet(999);
+    CHECK(r.rain.hist.empty() && r.temp.state == 20.0f);
+    r.rain_packet(1000);
+    CHECK(r.rain.hist.size() == 1 && std::fabs(r.rain.state - 254.0f) < 0.001f);
+    r.rain_packet(0);
+    CHECK(r.rain.hist.size() == 1 && std::fabs(r.rain.state - 254.0f) < 0.001f);
+    r.rain_packet(1001);
+    CHECK(r.rain.hist.size() == 2 && std::fabs(r.rain.state - 254.254f) < 0.001f);
+    r.rain_packet(65535);
+    CHECK(r.rain.hist.size() == 2);
+    r.rain_packet(1002);
+    CHECK(r.rain.hist.size() == 3 && std::fabs(r.rain.state - 254.508f) < 0.001f);
+    r.rain_packet(0);
+    CHECK(r.rain.hist.size() == 3);
+    r.rain_packet(1);
+    CHECK(r.rain.hist.size() == 5 && r.rain.hist[3] == 0 && r.rain.state == 0.254f);
+    CHECK(log_count("W Confirmed rain counter change") == 1);
+  }
+  {  // Counter and clock wrap. A timeout blanks rain but preserves the baseline.
+    fresh_start();
+    Rig r(0x5A);
+    g_now = 0u - 3 * SEND_INTERVAL_MS;
+    r.rain_packet(65534);
+    r.rain_packet(65534);
+    r.rain_packet(1);
+    CHECK(r.rain.hist.size() == 2 && r.rain.state == 0.254f);
+    r.idle(TIMEOUT_MS + 1);
+    CHECK(std::isnan(r.rain.state));
+    r.rain_packet(2);
+    CHECK(r.rain.state == 0.508f);
+  }
+  {  // At 16 s, seven tips are plausible and eight are not. Replace an unconfirmed candidate.
+    fresh_start();
+    Rig r(0x5A);
+    r.rain_packet(100);
+    r.rain_packet(100);
+    r.rain_packet(107);
+    CHECK(r.rain.hist.size() == 2 && r.rain.state == 107 * 0.254f);
+    r.rain_packet(115);
+    r.rain_packet(123);
+    CHECK(r.rain.hist.size() == 2);
+    r.rain_packet(130);
+    CHECK(r.rain.state == 130 * 0.254f);
+    r.rain_packet(500);
+    r.rain_packet(142);  // 12 tips in 32 s since 130, ignoring the outlier's timestamp
+    CHECK(r.rain.hist.size() == 4 && r.rain.state == 142 * 0.254f);
+  }
+  {  // Relearning discards both baseline and candidate, even for the same ID.
+    fresh_start();
+    Rig r;
+    r.learn(0x5A);
+    r.rain_packet(100);
+    r.rain_packet(99);
+    r.c->relearn();
+    r.learn(0x5A);
+    CHECK(std::isnan(r.rain.state));
+    r.rain_packet(101);
+    CHECK(r.rain.state == 101 * 0.254f);
+  }
   {  // Counters and radio status are published by the stats interval.
     fresh_start();
     Rig r;
@@ -398,6 +559,6 @@ int main() {
     std::printf("%d check(s) failed\n", failures);
     return 1;
   }
-  std::printf("component: all checks passed\n");
+  std::printf("component: all %d checks passed\n", checks);
   return 0;
 }

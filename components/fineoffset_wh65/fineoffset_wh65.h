@@ -20,6 +20,10 @@ static constexpr uint8_t LEARN_PACKETS = 3;
 static constexpr uint32_t LEARN_MIN_MS = 180000;
 static constexpr uint32_t LEARN_QUIET_MS = 1800000;
 static constexpr uint8_t LEARN_SLOTS = 4;
+static constexpr uint32_t STORE_RETRY_MS = 60000;
+// Allow about 300 mm/h plus two tips for timing variation between packets.
+static constexpr uint32_t RAIN_MARGIN_TIPS = 2;
+static constexpr uint32_t RAIN_MS_PER_TIP = 3000;
 // How often counters and radio status are published.
 static constexpr uint32_t STATS_INTERVAL_MS = 60000;
 
@@ -68,12 +72,16 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   void forget_quiet_ids_(uint32_t now);
   void start_learning_(uint32_t now);
   void publish_(const fineoffset::Wh65Reading &r, float rssi);
+  void publish_rain_(const fineoffset::Wh65Reading &r, uint32_t now);
   void publish_stale_();
   void publish_stats_();
-  void store_id_(bool valid);
+  bool store_id_(uint32_t value);
 
   cc1101::CC1101Component *radio_{nullptr};
   ESPPreferenceObject pref_;
+  bool store_pending_{false};
+  uint32_t pending_value_{0};
+  uint32_t last_store_ms_{0};
 
   bool fixed_id_{false};
   bool have_id_{false};
@@ -85,6 +93,8 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   };
   Heard heard_[LEARN_SLOTS]{};
   uint8_t heard_n_{0};
+  bool have_untracked_{false};
+  uint32_t last_untracked_ms_{0};
   bool learning_{false};
   uint32_t learn_start_ms_{0};
   bool warned_ambiguous_{false};
@@ -93,6 +103,14 @@ class FineOffsetWh65 : public Component, public cc1101::CC1101Listener {
   uint32_t last_ok_ms_{0};
   bool stale_{true};  // no current value; last_ok_ms_ is meaningful only while false
   bool warned_foreign_{false};
+
+  struct RainSample {
+    uint32_t ms;
+    uint16_t tips;
+    bool valid;
+  };
+  RainSample rain_baseline_{};
+  RainSample rain_candidate_{};
 
   uint32_t ok_count_{0};
   uint32_t bad_check_count_{0};
